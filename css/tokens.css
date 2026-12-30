@@ -1,0 +1,117 @@
+/* ==========================================================================
+   Q.G. GCM 2027 — Design Tokens (Matte Editorial / Utilitário)
+   Paleta contida · Uma única cor de destaque · Zero gradientes neon
+   ========================================================================== */
+
+:root,
+[data-theme="dark"] {
+  --bg-base: #0B0D10;
+  --bg-surface: #111419;
+  --bg-elevated: #171B22;
+  --bg-active: #1E232C;
+  --bg-overlay: rgba(6, 8, 11, 0.78);
+
+  --border: #222732;
+  --border-strong: #313949;
+
+  --text-primary: #ECEFF4;
+  --text-secondary: #96A0B0;
+  --text-muted: #636C7D;
+
+  /* Unica cor de destaque: azul aco fosco */
+  --accent: #4F86E8;
+  --accent-hover: #6294ED;
+  --accent-soft: rgba(79, 134, 232, 0.12);
+  --accent-border: rgba(79, 134, 232, 0.34);
+  --accent-fg: #FFFFFF;
+
+  /* Status semanticos dessaturados */
+  --status-ok: #3D9A6D;
+  --status-ok-soft: rgba(61, 154, 109, 0.12);
+  --status-ok-border: rgba(61, 154, 109, 0.32);
+
+  --status-warn: #C9922B;
+  --status-warn-soft: rgba(201, 146, 43, 0.12);
+  --status-warn-border: rgba(201, 146, 43, 0.32);
+
+  --status-err: #C65A5A;
+  --status-err-soft: rgba(198, 90, 90, 0.12);
+  --status-err-border: rgba(198, 90, 90, 0.32);
+
+  /* Mapa de calor discreto */
+  --heat-0: #171B22;
+  --heat-1: #1E2D45;
+  --heat-2: #284570;
+  --heat-3: #3663A6;
+  --heat-4: #4F86E8;
+
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --bg-base: #F6F7F9;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #EFF1F5;
+  --bg-active: #E5E9F0;
+  --bg-overlay: rgba(17, 20, 25, 0.45);
+
+  --border: #DDE2EA;
+  --border-strong: #C3CBD8;
+
+  --text-primary: #111419;
+  --text-secondary: #4B5565;
+  --text-muted: #687385;
+
+  --accent: #2E64C8;
+  --accent-hover: #2453AB;
+  --accent-soft: rgba(46, 100, 200, 0.09);
+  --accent-border: rgba(46, 100, 200, 0.28);
+  --accent-fg: #FFFFFF;
+
+  --status-ok: #267A51;
+  --status-ok-soft: rgba(38, 122, 81, 0.09);
+  --status-ok-border: rgba(38, 122, 81, 0.28);
+
+  --status-warn: #A06F16;
+  --status-warn-soft: rgba(160, 111, 22, 0.1);
+  --status-warn-border: rgba(160, 111, 22, 0.28);
+
+  --status-err: #B04242;
+  --status-err-soft: rgba(176, 66, 66, 0.09);
+  --status-err-border: rgba(176, 66, 66, 0.26);
+
+  --heat-0: #E8ECF2;
+  --heat-1: #C8D9F5;
+  --heat-2: #8FB2EA;
+  --heat-3: #5A8AE0;
+  --heat-4: #2E64C8;
+
+  color-scheme: light;
+}
+
+:root {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 12px;
+
+  --sidebar-width: 232px;
+  --topbar-height: 54px;
+  --bottom-nav-height: 60px;
+
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --dur: 140ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
