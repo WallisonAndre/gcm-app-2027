@@ -12,6 +12,69 @@ export function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+export function getInitials(name) {
+  const clean = String(name || 'GC').trim().replace(/[^a-zA-ZÀ-ÿ0-9\s]/g, '');
+  if (!clean) return 'GC';
+  const parts = clean.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return clean.slice(0, 2).toUpperCase();
+}
+
+export function renderSkeletonRows(count = 3) {
+  return `<div class="stack-sm" aria-hidden="true">${
+    Array.from({ length: count }).map(() => `<div class="skeleton-row"></div>`).join('')
+  }</div>`;
+}
+
+/**
+ * Parser Markdown restrito e seguro contra XSS.
+ * Escapa TODO HTML primeiro e so permite negrito, codigo inline, citacao e listas.
+ */
+export function renderSafeMarkdown(text) {
+  const escaped = escapeHtml(text || '');
+  const inline = (line) => line
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code class="md-code">$1</code>');
+
+  const lines = escaped.split(/\r?\n/);
+  const out = [];
+  let inUl = false;
+  let inOl = false;
+
+  const closeLists = () => {
+    if (inUl) { out.push('</ul>'); inUl = false; }
+    if (inOl) { out.push('</ol>'); inOl = false; }
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      closeLists();
+      continue;
+    }
+    if (trimmed.startsWith('&gt; ')) {
+      closeLists();
+      out.push(`<blockquote class="md-quote">${inline(trimmed.slice(5))}</blockquote>`);
+    } else if (/^[-*]\s+/.test(trimmed)) {
+      if (inOl) { out.push('</ol>'); inOl = false; }
+      if (!inUl) { out.push('<ul class="md-list">'); inUl = true; }
+      out.push(`<li>${inline(trimmed.replace(/^[-*]\s+/, ''))}</li>`);
+    } else if (/^\d+\.\s+/.test(trimmed)) {
+      if (inUl) { out.push('</ul>'); inUl = false; }
+      if (!inOl) { out.push('<ol class="md-list">'); inOl = true; }
+      out.push(`<li>${inline(trimmed.replace(/^\d+\.\s+/, ''))}</li>`);
+    } else if (/^#{1,3}\s+/.test(trimmed)) {
+      closeLists();
+      out.push(`<div class="md-heading">${inline(trimmed.replace(/^#{1,3}\s+/, ''))}</div>`);
+    } else {
+      closeLists();
+      out.push(`<p>${inline(trimmed)}</p>`);
+    }
+  }
+  closeLists();
+  return `<div class="md-content">${out.join('')}</div>`;
+}
+
 export function formatCurrencyBRL(value) {
   const num = Number(value || 0);
   return num.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });

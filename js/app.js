@@ -1,15 +1,39 @@
 /**
- * Q.G. GCM 2027 — Bootstrap e Roteador Simplificado (6 destinos claros)
- * Mantém compatibilidade com rotas internas antigas via ROUTE_ALIASES.
+ * Q.G. GCM 2027 v3.0 — Bootstrap, Roteador (6 destinos),
+ * Autenticação Supabase (opcional), Sync Local-First + Nuvem e Convite de Turma.
  */
 import { LEI_13022_ARTICLES } from '../data/lei13022-data.js';
 import { isAIConfigured } from './ai-mentor.js';
+import { APP_CONFIG, isSupabaseConfigured } from './config.js';
 import { icon } from './icons.js';
-import { daysSinceLastBackup, downloadBackupFile, parseBackupText } from './storage.js';
-import { getState, replaceState, subscribe, updateState } from './state.js';
+import {
+  clearAllLocalData,
+  daysSinceLastBackup,
+  downloadBackupFile,
+  getAuthMode,
+  hasMeaningfulLocalProgress,
+  mergeStatesForCloud,
+  parseBackupText,
+  setAuthMode,
+  setPendingInviteCode
+} from './storage.js';
+import { getCurrentUser, initSupabase, signOut } from './supabase-client.js';
+import { getState, replaceState, resetFactoryState, subscribe, updateState } from './state.js';
+import {
+  attachOnlineSyncListener,
+  fetchActiveAnnouncements,
+  fetchMyAIQuota,
+  getSyncStatus,
+  markSyncLocal,
+  pullRemoteBundle,
+  pushStateToCloud,
+  scheduleCloudSync,
+  subscribeSync
+} from './sync.js';
 import { getDueTopics, getFlashcardStats } from './srs.js';
 import { closeModal, escapeHtml, openModal, showToast } from './ui.js';
 
+import { openCloudMigrationModal, renderAuthView } from './views/auth.js';
 import { renderOnboardingView } from './views/onboarding.js';
 import { renderDashboardView } from './views/dashboard.js';
 import { renderAprovacaoHub, renderEstudarHub, renderPraticarHub } from './views/hubs.js';
@@ -21,10 +45,10 @@ import { renderBackupSettingsView } from './views/backup-settings.js';
 const ROUTES = [
   { id: 'dashboard', label: 'Hoje', short: 'Hoje', iconName: 'home', title: 'Hoje', section: 'Estudo', desc: 'Missão e próxima ação' },
   { id: 'estudar', label: 'Estudar', short: 'Estudar', iconName: 'book-open', title: 'Estudar', section: 'Estudo', desc: 'Edital, Lei 13.022 e timer' },
-  { id: 'praticar', label: 'Praticar', short: 'Praticar', iconName: 'file-text', title: 'Praticar', section: 'Estudo', desc: 'Simulados e flashcards 3D' },
+  { id: 'praticar', label: 'Praticar', short: 'Praticar', iconName: 'file-text', title: 'Praticar', section: 'Estudo', desc: 'Simulados, flashcards e turma' },
   { id: 'mentor', label: 'Mentor IA', short: 'Mentor', iconName: 'sparkles', title: 'Mentor IA', section: 'Estudo', desc: 'Mestre dos concursos GCM' },
   { id: 'aprovacao', label: 'TAF e Posse', short: 'TAF', iconName: 'activity', title: 'TAF e Posse', section: 'Aprovação', desc: 'Treino físico, etapas e reserva' },
-  { id: 'backup', label: 'Ajustes', short: 'Ajustes', iconName: 'sliders', title: 'Ajustes', section: 'Sistema', desc: 'Dia a dia, IA, backup e PWA' }
+  { id: 'backup', label: 'Ajustes', short: 'Ajustes', iconName: 'sliders', title: 'Ajustes', section: 'Sistema', desc: 'Dia a dia, conta, IA e backup' }
 ];
 
 const ROUTE_ALIASES = {
@@ -33,6 +57,7 @@ const ROUTE_ALIASES = {
   rotina: { hub: 'estudar', key: 'estudarSub', sub: 'rotina' },
   simulados: { hub: 'praticar', key: 'praticarSub', sub: 'simulados' },
   flashcards: { hub: 'praticar', key: 'praticarSub', sub: 'flashcards' },
+  turma: { hub: 'praticar', key: 'praticarSub', sub: 'turma' },
   taf: { hub: 'aprovacao', key: 'aprovacaoSub', sub: 'taf' },
   posse: { hub: 'aprovacao', key: 'aprovacaoSub', sub: 'posse' }
 };
@@ -54,6 +79,9 @@ let waitingServiceWorker = null;
 let reloadingForSw = false;
 let bannerDismissed = false;
 let forceOnboarding = false;
+let showingAuth = false;
+let cloudUser = null;
+let announcements = [];
 let lastNavParams = {};
 
 function normalizeRoute(routeId) {
@@ -69,6 +97,21 @@ function applyTheme(theme) {
   if (metaTheme) metaTheme.setAttribute('content', safe === 'dark' ? '#0B0D10' : '#F6F7F9');
   const btn = document.getElementById('header-theme-btn');
   if (btn) btn.innerHTML = safe === 'dark' ? icon('sun', 15) : icon('moon', 15);
+}
+
+function updateSyncIndicatorUI() {
+  const el = document.getElementById('save-indicator');
+  if (!el) return;
+  const { status } = getSyncStatus();
+  const labels = {
+    local: 'Apenas local',
+    synced: 'Sincronizado',
+    syncing: 'Sincronizando...',
+    pending: 'Pendente (offline)',
+    error: 'Erro de sync'
+  };
+  el.textContent = labels[status] || 'Apenas local';
+  el.className = `topbar-save hide-mobile sync-text-${status}`;
 }
 
 function hydrateStaticChrome() {
@@ -127,12 +170,11 @@ function closeMobileSheet() {
 function navigate(routeId, params = {}) {
   const resolved = normalizeRoute(routeId);
   lastNavParams = params || {};
+  showingAuth = false;
   closeMobileSheet();
   updateState((s) => {
     s.settings.activeTab = resolved.hub;
-    if (resolved.key && resolved.sub) {
-      s.ui[resolved.key] = resolved.sub;
-    }
+    if (resolved.key && resolved.sub) s.ui[resolved.key] = resolved.sub;
   }, { save: true, render: true });
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
@@ -163,42 +205,28 @@ function openIntervaloModal() {
         <button type="button" class="row-item" style="width:100%; background:none; border-left:none; border-right:none; border-top:none; text-align:left" data-iv-quiz>
           <span class="row" style="gap:10px">
             ${icon('file-text', 16, 'text-accent')}
-            <span>
-              <div class="text-sm font-medium text-primary">5 questões rápidas</div>
-              <div class="text-xs text-muted">Simulado offline com gabarito comentado</div>
-            </span>
+            <span><div class="text-sm font-medium text-primary">5 questões rápidas</div><div class="text-xs text-muted">Simulado offline com gabarito comentado</div></span>
           </span>
           <span class="num text-xs text-muted">~6 min</span>
         </button>
-
         <button type="button" class="row-item" style="width:100%; background:none; border-left:none; border-right:none; border-top:none; text-align:left" data-iv-cards>
           <span class="row" style="gap:10px">
             ${icon('layers', 16, 'text-accent')}
-            <span>
-              <div class="text-sm font-medium text-primary">Revisão de flashcards</div>
-              <div class="text-xs text-muted num">${fcStats.due} pendente(s) para hoje</div>
-            </span>
+            <span><div class="text-sm font-medium text-primary">Revisão de flashcards</div><div class="text-xs text-muted num">${fcStats.due} pendente(s) para hoje</div></span>
           </span>
           <span class="num text-xs text-muted">~5 min</span>
         </button>
-
         <button type="button" class="row-item" style="width:100%; background:none; border-left:none; border-right:none; border-top:none; text-align:left" data-iv-lei>
           <span class="row" style="gap:10px">
             ${icon('book-open', 16, 'text-accent')}
-            <span>
-              <div class="text-sm font-medium text-primary">Ler Lei 13.022/2014</div>
-              <div class="text-xs text-muted num">${unreadLei} bloco(s) não lido(s)</div>
-            </span>
+            <span><div class="text-sm font-medium text-primary">Ler Lei 13.022/2014</div><div class="text-xs text-muted num">${unreadLei} bloco(s) não lido(s)</div></span>
           </span>
           <span class="num text-xs text-muted">~5 min</span>
         </button>
       </div>
     `,
     onMount(root) {
-      root.querySelector('[data-iv-quiz]')?.addEventListener('click', () => {
-        closeModal();
-        startQuickQuiz({ count: 5, subjectId: 'all' });
-      });
+      root.querySelector('[data-iv-quiz]')?.addEventListener('click', () => { closeModal(); startQuickQuiz({ count: 5, subjectId: 'all' }); });
       root.querySelector('[data-iv-cards]')?.addEventListener('click', () => {
         closeModal();
         updateState((s) => { s.ui.fcFilter = 'due'; }, { save: false, render: false });
@@ -233,7 +261,7 @@ function renderNavigation(state) {
   const dueTopicsCount = getDueTopics(state.edital).length;
   const dueCardsCount = getFlashcardStats(state.flashcards).due;
   const backupDays = daysSinceLastBackup(state);
-  const aiOn = isAIConfigured(state);
+  const aiOn = isAIConfigured(state, cloudUser);
 
   const sidebar = document.getElementById('desktop-nav');
   if (sidebar) {
@@ -265,7 +293,6 @@ function renderNavigation(state) {
   const bnav = document.getElementById('mobile-bottom-nav');
   if (bnav) {
     const isSecondaryActive = MOBILE_SHEET_ITEMS.includes(active);
-    const hasSecondaryAlert = backupDays >= 7;
     bnav.innerHTML = `
       ${MOBILE_PRIMARY.map((id) => {
         const r = ROUTES.find((x) => x.id === id);
@@ -281,7 +308,7 @@ function renderNavigation(state) {
       <button type="button" class="bnav-btn ${isSecondaryActive ? 'is-active' : ''}" id="mobile-more-btn">
         ${icon('menu', 19)}
         <span>Mais</span>
-        ${hasSecondaryAlert ? '<span class="bnav-dot"></span>' : ''}
+        ${backupDays >= 7 ? '<span class="bnav-dot"></span>' : ''}
       </button>
     `;
     bnav.querySelectorAll('[data-nav]').forEach((btn) => {
@@ -297,10 +324,7 @@ function renderNavigation(state) {
       const meta = id === 'backup' && backupDays >= 7 ? `Backup ${backupDays}d` : r.desc;
       return `
         <button type="button" class="sheet-row ${active === id ? 'is-active' : ''}" data-nav="${id}">
-          <span class="row" style="gap:10px">
-            ${icon(r.iconName, 18)}
-            <span>${escapeHtml(r.label)}</span>
-          </span>
+          <span class="row" style="gap:10px">${icon(r.iconName, 18)}<span>${escapeHtml(r.label)}</span></span>
           <span class="text-xs text-muted num">${escapeHtml(meta)}</span>
         </button>
       `;
@@ -323,6 +347,62 @@ function renderNavigation(state) {
   }
 }
 
+async function handleCloudSignInSuccess(user, { askMigration = true } = {}) {
+  cloudUser = user;
+  setAuthMode('cloud');
+  showingAuth = false;
+
+  try {
+    const bundle = await pullRemoteBundle(user.id);
+    if (bundle?.profile?.role) {
+      updateState((s) => { s.cloud.role = bundle.profile.role; }, { save: true, render: false });
+    }
+    const localState = getState();
+    const remoteState = bundle?.remoteState || null;
+    const localHasData = hasMeaningfulLocalProgress(localState);
+
+    if (askMigration && localHasData) {
+      openCloudMigrationModal({
+        hasRemote: Boolean(remoteState),
+        async onMerge() {
+          const merged = remoteState ? mergeStatesForCloud(localState, remoteState) : { ...localState, profile: { ...localState.profile, onboarded: true } };
+          if (bundle?.profile?.role) merged.cloud.role = bundle.profile.role;
+          replaceState(merged);
+          await pushStateToCloud(merged);
+          showToast('Progresso sincronizado com a nuvem.');
+        },
+        onUseRemote() {
+          if (!remoteState) return;
+          const next = mergeStatesForCloud(getState(), remoteState);
+          replaceState(remoteState ? { ...next, ...remoteState, cloud: { ...next.cloud, role: bundle?.profile?.role || 'user' }, profile: { ...(remoteState.profile || next.profile), onboarded: true } } : next);
+          showToast('Dados da nuvem carregados.');
+        },
+        onSkipUpload() {
+          markSyncLocal();
+        }
+      });
+    } else if (remoteState) {
+      const merged = mergeStatesForCloud(localState, remoteState);
+      if (bundle?.profile?.role) merged.cloud.role = bundle.profile.role;
+      replaceState(merged);
+      await pushStateToCloud(merged);
+    } else {
+      await pushStateToCloud(getState());
+    }
+
+    const [anns, quota] = await Promise.all([
+      fetchActiveAnnouncements(),
+      fetchMyAIQuota(APP_CONFIG.AI_DAILY_LIMIT_DEFAULT)
+    ]);
+    announcements = anns;
+    if (quota) updateState((s) => { s.cloud.aiQuota = quota; }, { save: true, render: false });
+  } catch (err) {
+    console.warn('Erro ao inicializar nuvem:', err?.message || err);
+  }
+
+  renderShell(getState());
+}
+
 const appCtx = {
   navigate,
   openIntervaloModal,
@@ -331,6 +411,29 @@ const appCtx = {
   toggleTheme,
   exportBackup,
   importBackup,
+  getCloudUser: () => cloudUser,
+  getAnnouncements: () => announcements,
+  openAuthScreen() {
+    showingAuth = true;
+    renderShell(getState());
+  },
+  async syncNow() {
+    return pushStateToCloud(getState());
+  },
+  async signOutAccount({ clearLocal = false } = {}) {
+    await signOut();
+    cloudUser = null;
+    announcements = [];
+    setAuthMode('local');
+    markSyncLocal();
+    if (clearLocal) {
+      clearAllLocalData();
+      resetFactoryState({ keepOnboarded: false });
+    } else {
+      updateState((s) => { s.cloud.role = 'user'; s.cloud.aiQuota = null; });
+    }
+    showToast('Sessão encerrada.');
+  },
   reopenOnboarding() {
     forceOnboarding = true;
     renderShell(getState());
@@ -366,6 +469,19 @@ function renderShell(state) {
   const shell = document.getElementById('app-shell');
   const bnav = document.getElementById('mobile-bottom-nav');
 
+  if (showingAuth) {
+    shell?.classList.add('hidden');
+    bnav?.classList.add('hidden');
+    obRoot?.classList.remove('hidden');
+    renderAuthView(obRoot, {
+      canCancel: Boolean(state.profile?.onboarded),
+      onCancel: () => { showingAuth = false; renderShell(getState()); },
+      onUseLocal: () => { setAuthMode('local'); showingAuth = false; markSyncLocal(); renderShell(getState()); },
+      onAuthenticated: (user) => handleCloudSignInSuccess(user, { askMigration: true })
+    });
+    return;
+  }
+
   if (forceOnboarding || !state.profile?.onboarded) {
     shell?.classList.add('hidden');
     bnav?.classList.add('hidden');
@@ -385,6 +501,7 @@ function renderShell(state) {
   bnav?.classList.remove('hidden');
   renderNavigation(state);
   renderCurrentView(state);
+  updateSyncIndicatorUI();
 }
 
 function showSwUpdateBanner(worker) {
@@ -395,13 +512,11 @@ function showSwUpdateBanner(worker) {
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator)) return;
   if (location.protocol !== 'https:' && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') return;
-
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (reloadingForSw) return;
     reloadingForSw = true;
     window.location.reload();
   });
-
   navigator.serviceWorker.register('./sw.js', { scope: './' })
     .then((reg) => {
       if (reg.waiting && navigator.serviceWorker.controller) showSwUpdateBanner(reg.waiting);
@@ -416,7 +531,43 @@ function registerServiceWorker() {
     .catch((err) => console.warn('SW não registrado:', err));
 }
 
+async function initCloudIfAvailable() {
+  if (!isSupabaseConfigured()) {
+    markSyncLocal();
+    return;
+  }
+  const sb = await initSupabase();
+  if (!sb) {
+    markSyncLocal();
+    return;
+  }
+  const existingUser = await getCurrentUser();
+  if (existingUser) {
+    await handleCloudSignInSuccess(existingUser, { askMigration: false });
+  } else if (!getAuthMode()) {
+    markSyncLocal();
+  }
+  sb.auth.onAuthStateChange((event, session) => {
+    if (event === 'SIGNED_IN' && session?.user && !cloudUser) {
+      handleCloudSignInSuccess(session.user, { askMigration: true });
+    } else if (event === 'SIGNED_OUT') {
+      cloudUser = null;
+      markSyncLocal();
+    }
+  });
+}
+
 function boot() {
+  // Captura link de convite (?convite=GCM-XXXX)
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const invite = params.get('convite');
+    if (invite) {
+      setPendingInviteCode(invite);
+      showToast(`Convite detectado: ${invite.toUpperCase()}`, 'info');
+    }
+  } catch {}
+
   hydrateStaticChrome();
   const state = getState();
   applyTheme(state.settings.theme);
@@ -452,21 +603,21 @@ function boot() {
 
   subscribe((nextState, meta) => {
     if (meta.themeChanged) applyTheme(nextState.settings.theme);
-    const saveEl = document.getElementById('save-indicator');
-    if (saveEl && meta.save) {
-      saveEl.textContent = 'Salvo agora';
-      setTimeout(() => { saveEl.textContent = 'Salvo'; }, 1200);
-    }
+    if (meta.save && cloudUser) scheduleCloudSync(nextState);
     if (meta.render) renderShell(nextState);
   });
+
+  subscribeSync(() => updateSyncIndicatorUI());
+  attachOnlineSyncListener(getState);
 
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
     deferredInstallPrompt = e;
-    if (getState().settings.activeTab === 'backup' && !forceOnboarding) renderCurrentView(getState());
+    if (getState().settings.activeTab === 'backup' && !forceOnboarding && !showingAuth) renderCurrentView(getState());
   });
 
   registerServiceWorker();
+  initCloudIfAvailable();
 }
 
 document.addEventListener('DOMContentLoaded', boot);

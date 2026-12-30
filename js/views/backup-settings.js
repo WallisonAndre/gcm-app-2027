@@ -4,16 +4,27 @@
  * 2) Mentor IA (Gemini gratuito / OpenAI-compatível + teste de conexão)
  * 3) Compartilhar e backup (pacotes .json, link, PWA, backup completo, tema e som)
  */
-import { askAIMentor, BANCA_LABELS, isAIConfigured, STUDY_WINDOW_LABELS } from '../ai-mentor.js';
+import { askAIMentor, BANCA_LABELS, hasBYOKKey, STUDY_WINDOW_LABELS } from '../ai-mentor.js';
+import { isSupabaseConfigured } from '../config.js';
 import { WEEKDAY_NAMES, WEEKDAY_SHORT } from '../analytics.js';
 import { icon } from '../icons.js';
 import { applyTargetExamToConcursos, daysSinceLastBackup, mergeContentPack, StorageRepository } from '../storage.js';
 import { resetFactoryState, updateState } from '../state.js';
+import { deleteAccountAndData, getSyncStatus } from '../sync.js';
+import {
+  getAdminAIUsage,
+  listAnnouncementsAdmin,
+  listFlaggedContentAdmin,
+  moderateSharedContent,
+  publishAnnouncement,
+  toggleAnnouncement
+} from '../turma-service.js';
 import { confirmDialog, copyToClipboard, escapeHtml, formatDateBR, showToast } from '../ui.js';
 
 let lastMergeSummary = null;
 let showApiKey = false;
 let testingAI = false;
+let adminCache = { loaded: false, flagged: { questions: [], flashcards: [] }, announcements: [], aiUsage: null };
 
 function renderDiaTab(state) {
   const profile = state.profile || {};
@@ -170,75 +181,220 @@ function renderDiaTab(state) {
   `;
 }
 
-function renderIATab(state) {
+function renderIATab(state, ctx) {
   const ai = state.ai || {};
-  const connected = isAIConfigured(state);
+  const cloudUser = ctx.getCloudUser?.();
+  const hasServerAI = Boolean(isSupabaseConfigured() && cloudUser);
+  const byok = hasBYOKKey(state);
+  const quota = state.cloud?.aiQuota;
+
   return `
     <div class="stack-md">
-      <form id="ai-config-form" class="panel stack-md">
+      <section class="panel stack-sm">
         <div class="panel-head" style="margin-bottom:0">
           <div>
-            <h3 class="panel-title">Conexão do Mentor IA</h3>
-            <p class="panel-subtitle">Sua chave fica salva apenas neste aparelho e nunca é incluída em backups ou pacotes.</p>
+            <h3 class="panel-title">Mentor IA seguro no servidor</h3>
+            <p class="panel-subtitle">
+              ${hasServerAI
+                ? 'Conectado via Edge Function do Supabase. Nenhuma chave privada fica exposta no seu navegador.'
+                : 'Entre na sua conta (em Conta e nuvem) para usar a IA segura do servidor sem configurar chave.'}
+            </p>
           </div>
-          <span class="tag ${connected ? 'tag-ok' : ''}">${connected ? 'Chave configurada' : 'Modo offline'}</span>
+          <span class="tag ${hasServerAI ? 'tag-ok' : ''}">${hasServerAI ? 'Ativo' : 'Offline'}</span>
         </div>
+        ${hasServerAI && quota ? `<div class="num text-xs text-secondary">Cota de hoje: ${quota.used}/${quota.limit} usadas · ${quota.remaining} restantes</div>` : ''}
+        ${!hasServerAI ? `<div><button type="button" class="btn btn-sm btn-primary" id="ia-goto-auth">${icon('log-in', 13)} Entrar ou criar conta</button></div>` : ''}
+      </section>
 
-        <div class="grid grid-2" style="gap:12px">
+      <details class="panel details-box" ${byok ? 'open' : ''}>
+        <summary class="text-sm font-medium" style="cursor:pointer">
+          Avançado: usar chave própria opcional (BYOK)
+        </summary>
+
+        <form id="ai-config-form" class="stack-md" style="margin-top:14px">
+          <p class="text-xs text-muted" style="margin:0">
+            Salva apenas neste aparelho e removida automaticamente de backups <code>.json</code>.
+          </p>
+          <div class="grid grid-2" style="gap:12px">
+            <div class="field">
+              <label for="ai-provider">Provedor</label>
+              <select id="ai-provider" class="select input-sm">
+                <option value="gemini" ${ai.provider !== 'openai' ? 'selected' : ''}>Google Gemini</option>
+                <option value="openai" ${ai.provider === 'openai' ? 'selected' : ''}>OpenAI / Groq / OpenRouter</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ai-model">Modelo</label>
+              <input id="ai-model" class="input input-sm num" value="${escapeHtml(ai.model || 'gemini-2.5-flash')}" placeholder="gemini-2.5-flash">
+            </div>
+          </div>
+
           <div class="field">
-            <label for="ai-provider">Provedor</label>
-            <select id="ai-provider" class="select input-sm">
-              <option value="gemini" ${ai.provider !== 'openai' ? 'selected' : ''}>Google Gemini (chave gratuita)</option>
-              <option value="openai" ${ai.provider === 'openai' ? 'selected' : ''}>OpenAI / Groq / OpenRouter compatível</option>
-            </select>
+            <label for="ai-key">Chave API</label>
+            <div class="row" style="gap:8px">
+              <input id="ai-key" class="input input-sm num" style="flex:1" type="${showApiKey ? 'text' : 'password'}"
+                value="${escapeHtml(ai.apiKey || '')}" placeholder="AIza... ou sk-...">
+              <button type="button" class="btn btn-sm" id="btn-toggle-key">${showApiKey ? 'Ocultar' : 'Mostrar'}</button>
+            </div>
           </div>
-          <div class="field">
-            <label for="ai-model">Modelo</label>
-            <input id="ai-model" class="input input-sm num" value="${escapeHtml(ai.model || 'gemini-2.5-flash')}" placeholder="gemini-2.5-flash">
+
+          <div class="field ${ai.provider === 'openai' ? '' : 'hidden'}" id="ai-endpoint-wrap">
+            <label for="ai-endpoint">Endpoint (opcional para OpenAI-compatível)</label>
+            <input id="ai-endpoint" class="input input-sm num" value="${escapeHtml(ai.customEndpoint || '')}"
+              placeholder="https://api.openai.com/v1/chat/completions">
           </div>
+
+          <div class="row-wrap" style="gap:8px">
+            <button type="submit" class="btn btn-primary btn-sm">Salvar chave</button>
+            <button type="button" class="btn btn-sm" id="btn-test-ai" ${testingAI ? 'disabled' : ''}>
+              ${testingAI ? 'Testando...' : 'Testar conexão'}
+            </button>
+            ${byok ? `<button type="button" class="btn btn-sm btn-danger" id="btn-clear-ai-key">Remover chave</button>` : ''}
+          </div>
+        </form>
+      </details>
+    </div>
+  `;
+}
+
+function renderContaTab(state, ctx) {
+  const configured = isSupabaseConfigured();
+  const user = ctx.getCloudUser?.() || null;
+  const sync = getSyncStatus();
+  const statusMap = {
+    local: { label: 'Apenas local', cls: '' },
+    synced: { label: 'Sincronizado', cls: 'tag-ok' },
+    syncing: { label: 'Sincronizando...', cls: 'tag-accent' },
+    pending: { label: 'Pendente (offline)', cls: 'tag-warn' },
+    error: { label: 'Erro ao sincronizar', cls: 'tag-err' }
+  };
+  const badge = statusMap[sync.status] || statusMap.local;
+
+  return `
+    <div class="stack-md">
+      <section class="panel stack-md">
+        <div class="panel-head" style="margin-bottom:0">
+          <div>
+            <h3 class="panel-title">Conta e sincronização</h3>
+            <p class="panel-subtitle">Local-first: salva instantaneamente no aparelho e envia à nuvem em segundo plano.</p>
+          </div>
+          <span class="tag ${badge.cls}">${escapeHtml(badge.label)}</span>
         </div>
 
-        <div class="field">
-          <label for="ai-key">Chave API (API Key)</label>
-          <div class="row" style="gap:8px">
-            <input id="ai-key" class="input input-sm num" style="flex:1" type="${showApiKey ? 'text' : 'password'}"
-              value="${escapeHtml(ai.apiKey || '')}" placeholder="Cole sua chave aqui (ex.: AIza...)">
-            <button type="button" class="btn btn-sm" id="btn-toggle-key">${showApiKey ? 'Ocultar' : 'Mostrar'}</button>
+        ${!configured ? `
+          <p class="text-sm text-secondary" style="margin:0">
+            Supabase ainda não configurado. Consulte <code>SETUP_SUPABASE.md</code> para ativar login, nuvem, IA no servidor e grupos privados.
+          </p>
+        ` : !user ? `
+          <p class="text-sm text-secondary" style="margin:0">
+            Você está no modo local. Crie uma conta ou entre para sincronizar entre celular e PC e participar da turma.
+          </p>
+          <div>
+            <button type="button" class="btn btn-primary" id="btn-conta-login">${icon('log-in', 14)} Entrar ou criar conta</button>
           </div>
-        </div>
+        ` : `
+          <div class="row-list">
+            <div class="row-item">
+              <span class="text-sm text-secondary">E-mail</span>
+              <span class="num text-sm">${escapeHtml(user.email || '-')}</span>
+            </div>
+            <div class="row-item">
+              <span class="text-sm text-secondary">Papel</span>
+              <span class="tag ${state.cloud?.role === 'admin' ? 'tag-accent' : ''}">${state.cloud?.role === 'admin' ? 'Administrador' : 'Estudante'}</span>
+            </div>
+          </div>
+          <div class="row-wrap" style="gap:8px">
+            <button type="button" class="btn btn-sm btn-primary" id="btn-sync-now">${icon('refresh-cw', 13)} Sincronizar agora</button>
+            <button type="button" class="btn btn-sm" id="btn-sign-out">${icon('log-out', 13)} Sair da conta</button>
+            <button type="button" class="btn btn-sm btn-danger" id="btn-delete-account">Excluir minha conta e dados</button>
+          </div>
+        `}
+      </section>
+    </div>
+  `;
+}
 
-        <div class="field ${ai.provider === 'openai' ? '' : 'hidden'}" id="ai-endpoint-wrap">
-          <label for="ai-endpoint">Endpoint (opcional para OpenAI-compatível)</label>
-          <input id="ai-endpoint" class="input input-sm num" value="${escapeHtml(ai.customEndpoint || '')}"
-            placeholder="https://api.openai.com/v1/chat/completions">
+function renderAdminTab() {
+  const { flagged, announcements, aiUsage, loaded } = adminCache;
+  if (!loaded) {
+    return `<div class="panel"><div class="text-sm text-muted">Carregando painel administrativo...</div></div>`;
+  }
+  return `
+    <div class="stack-md">
+      <section class="metric-strip">
+        <div class="metric-cell">
+          <div class="metric-label">IA hoje</div>
+          <div class="metric-value">${aiUsage?.calls_today ?? 0}</div>
+          <div class="metric-sub">consultas</div>
         </div>
+        <div class="metric-cell">
+          <div class="metric-label">Usuários IA hoje</div>
+          <div class="metric-value">${aiUsage?.users_today ?? 0}</div>
+          <div class="metric-sub">únicos</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">IA últimos 7d</div>
+          <div class="metric-value">${aiUsage?.calls_7d ?? 0}</div>
+          <div class="metric-sub">chamadas</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">Em revisão</div>
+          <div class="metric-value">${(flagged.questions?.length || 0) + (flagged.flashcards?.length || 0)}</div>
+          <div class="metric-sub">itens sinalizados</div>
+        </div>
+      </section>
 
-        <div class="row-wrap" style="gap:8px">
-          <button type="submit" class="btn btn-primary">Salvar configuração</button>
-          <button type="button" class="btn" id="btn-test-ai" ${testingAI ? 'disabled' : ''}>
-            ${testingAI ? 'Testando...' : 'Testar conexão'}
-          </button>
-          ${connected ? `<button type="button" class="btn btn-danger" id="btn-clear-ai-key">Remover chave</button>` : ''}
+      <form id="admin-ann-form" class="panel stack-sm">
+        <h3 class="panel-title">Publicar aviso ou atualização de edital</h3>
+        <div class="grid grid-2" style="gap:10px">
+          <input id="ann-title" class="input input-sm" required placeholder="Título curto do aviso">
+          <select id="ann-level" class="select input-sm">
+            <option value="info">Informativo</option>
+            <option value="warn">Atenção</option>
+            <option value="urgent">Urgente</option>
+          </select>
         </div>
+        <textarea id="ann-body" class="textarea" placeholder="Detalhes opcionais..."></textarea>
+        <button type="submit" class="btn btn-primary btn-sm">Publicar aviso</button>
       </form>
 
       <section class="panel">
-        <div class="panel-head">
-          <h3 class="panel-title">Como obter uma chave gratuita (Gemini)</h3>
+        <div class="panel-head"><h3 class="panel-title">Avisos publicados</h3></div>
+        <div class="row-list">
+          ${announcements.length === 0 ? `<div class="empty-state" style="padding:10px">Nenhum aviso publicado.</div>` : announcements.map((a) => `
+            <div class="row-item">
+              <div>
+                <div class="text-sm font-medium">${escapeHtml(a.title)}</div>
+                <div class="text-xs text-muted">${escapeHtml(a.level)} · ${a.active ? 'Ativo' : 'Arquivado'}</div>
+              </div>
+              <button type="button" class="btn btn-sm" data-toggle-ann="${a.id}" data-ann-active="${a.active ? '1' : '0'}">
+                ${a.active ? 'Arquivar' : 'Ativar'}
+              </button>
+            </div>
+          `).join('')}
         </div>
-        <div class="row-list text-sm text-secondary">
-          <div class="row-item" style="justify-content:flex-start; gap:10px">
-            <span class="num text-xs text-muted">01</span>
-            <span>Acesse <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" class="text-accent">Google AI Studio</a> com sua conta Google.</span>
-          </div>
-          <div class="row-item" style="justify-content:flex-start; gap:10px">
-            <span class="num text-xs text-muted">02</span>
-            <span>Clique em <strong>Create API key</strong> e copie a chave gerada.</span>
-          </div>
-          <div class="row-item" style="justify-content:flex-start; gap:10px">
-            <span class="num text-xs text-muted">03</span>
-            <span>Cole no campo acima e clique em <strong>Salvar configuração</strong>. O app continua funcionando offline se preferir não usar chave.</span>
-          </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h3 class="panel-title">Moderação de conteúdos reportados</h3></div>
+        <div class="row-list">
+          ${flagged.questions.length === 0 && flagged.flashcards.length === 0
+            ? `<div class="empty-state" style="padding:10px">Nenhum item pendente de revisão.</div>`
+            : [
+                ...flagged.questions.map((q) => ({ type: 'question', id: q.id, text: q.statement, subject: q.subject, reports: q.report_count, status: q.status })),
+                ...flagged.flashcards.map((f) => ({ type: 'flashcard', id: f.id, text: f.front, subject: f.subject, reports: f.report_count, status: f.status }))
+              ].map((it) => `
+                <div class="row-item" style="flex-wrap:wrap">
+                  <div style="min-width:0; flex:1">
+                    <div class="text-xs text-muted num">${it.type === 'question' ? 'Questão' : 'Card'} · ${escapeHtml(it.subject)} · ${it.reports} denúncia(s) · ${escapeHtml(it.status)}</div>
+                    <div class="text-xs truncate">${escapeHtml(it.text)}</div>
+                  </div>
+                  <div class="row" style="gap:6px">
+                    <button type="button" class="btn btn-sm btn-ok" data-mod-type="${it.type}" data-mod-id="${it.id}" data-mod-st="active">Aprovar</button>
+                    <button type="button" class="btn btn-sm btn-danger" data-mod-type="${it.type}" data-mod-id="${it.id}" data-mod-st="hidden">Ocultar</button>
+                  </div>
+                </div>
+              `).join('')}
         </div>
       </section>
     </div>
@@ -383,18 +539,40 @@ function renderShareTab(state, ctx) {
 }
 
 export function renderBackupSettingsView(container, state, ctx) {
+  const isAdmin = state.cloud?.role === 'admin' && Boolean(ctx.getCloudUser?.());
   const sub = state.ui.ajustesSub || 'dia';
+  const safeSub = sub === 'admin' && !isAdmin ? 'dia' : sub;
+
+  if (safeSub === 'admin' && isAdmin && !adminCache.loaded) {
+    Promise.all([listFlaggedContentAdmin(), listAnnouncementsAdmin(), getAdminAIUsage()])
+      .then(([flagged, announcements, aiUsage]) => {
+        adminCache = { loaded: true, flagged, announcements, aiUsage };
+        renderBackupSettingsView(container, state, ctx);
+      })
+      .catch((err) => showToast(err?.message || 'Erro ao carregar admin.', 'err'));
+  }
+
   container.innerHTML = `
     <div class="stack-md">
       <div class="hub-bar">
         <div class="tabs" role="tablist">
-          <button type="button" class="tab-btn ${sub === 'dia' ? 'is-active' : ''}" data-aj-sub="dia">Meu dia a dia</button>
-          <button type="button" class="tab-btn ${sub === 'ia' ? 'is-active' : ''}" data-aj-sub="ia">Mentor IA</button>
-          <button type="button" class="tab-btn ${sub === 'share' ? 'is-active' : ''}" data-aj-sub="share">Compartilhar e backup</button>
+          <button type="button" class="tab-btn ${safeSub === 'dia' ? 'is-active' : ''}" data-aj-sub="dia">Meu dia a dia</button>
+          <button type="button" class="tab-btn ${safeSub === 'conta' ? 'is-active' : ''}" data-aj-sub="conta">Conta e nuvem</button>
+          <button type="button" class="tab-btn ${safeSub === 'ia' ? 'is-active' : ''}" data-aj-sub="ia">Mentor IA</button>
+          <button type="button" class="tab-btn ${safeSub === 'share' ? 'is-active' : ''}" data-aj-sub="share">Compartilhar e backup</button>
+          ${isAdmin ? `<button type="button" class="tab-btn ${safeSub === 'admin' ? 'is-active' : ''}" data-aj-sub="admin">Administração</button>` : ''}
         </div>
       </div>
 
-      ${sub === 'ia' ? renderIATab(state) : sub === 'share' ? renderShareTab(state, ctx) : renderDiaTab(state)}
+      ${safeSub === 'conta'
+        ? renderContaTab(state, ctx)
+        : safeSub === 'ia'
+          ? renderIATab(state, ctx)
+          : safeSub === 'share'
+            ? renderShareTab(state, ctx)
+            : safeSub === 'admin' && isAdmin
+              ? renderAdminTab()
+              : renderDiaTab(state)}
     </div>
   `;
 
@@ -479,6 +657,80 @@ export function renderBackupSettingsView(container, state, ctx) {
   container.querySelector('#btn-reopen-onboarding')?.addEventListener('click', () => ctx.reopenOnboarding());
 
   // --- Sub-aba Mentor IA ---
+  container.querySelector('#ia-goto-auth')?.addEventListener('click', () => ctx.openAuthScreen?.());
+
+  // --- Sub-aba Conta e nuvem ---
+  container.querySelector('#btn-conta-login')?.addEventListener('click', () => ctx.openAuthScreen?.());
+  container.querySelector('#btn-sync-now')?.addEventListener('click', async () => {
+    const ok = await ctx.syncNow?.();
+    showToast(ok ? 'Dados sincronizados.' : 'Sem conexão ou pendente.', ok ? 'ok' : 'warn');
+    renderBackupSettingsView(container, state, ctx);
+  });
+  container.querySelector('#btn-sign-out')?.addEventListener('click', () => {
+    confirmDialog({
+      title: 'Sair da conta?',
+      message: 'Você pode manter o progresso local neste aparelho ou limpar o cache local.',
+      confirmLabel: 'Sair e manter local',
+      onConfirm: () => ctx.signOutAccount?.({ clearLocal: false })
+    });
+  });
+  container.querySelector('#btn-delete-account')?.addEventListener('click', () => {
+    confirmDialog({
+      title: 'Excluir conta e todos os dados?',
+      message: 'Esta ação apaga permanentemente seus dados na nuvem e neste dispositivo (LGPD). Não pode ser desfeita.',
+      confirmLabel: 'Excluir permanentemente',
+      danger: true,
+      async onConfirm() {
+        try {
+          await deleteAccountAndData();
+          await ctx.signOutAccount?.({ clearLocal: true });
+          showToast('Conta e dados excluídos.', 'warn');
+        } catch (err) {
+          showToast(err?.message || 'Erro ao excluir conta.', 'err');
+        }
+      }
+    });
+  });
+
+  // --- Sub-aba Administração ---
+  container.querySelector('#admin-ann-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await publishAnnouncement({
+        title: container.querySelector('#ann-title').value.trim(),
+        body: container.querySelector('#ann-body').value.trim(),
+        level: container.querySelector('#ann-level').value
+      });
+      adminCache.loaded = false;
+      showToast('Aviso publicado.');
+      renderBackupSettingsView(container, state, ctx);
+    } catch (err) {
+      showToast(err?.message || 'Erro ao publicar.', 'err');
+    }
+  });
+  container.querySelectorAll('[data-toggle-ann]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await toggleAnnouncement(btn.dataset.toggleAnn, btn.dataset.annActive !== '1');
+        adminCache.loaded = false;
+        renderBackupSettingsView(container, state, ctx);
+      } catch (err) {
+        showToast(err?.message || 'Erro ao atualizar aviso.', 'err');
+      }
+    });
+  });
+  container.querySelectorAll('[data-mod-id]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await moderateSharedContent(btn.dataset.modType, btn.dataset.modId, btn.dataset.modSt);
+        adminCache.loaded = false;
+        showToast('Moderação aplicada.');
+        renderBackupSettingsView(container, state, ctx);
+      } catch (err) {
+        showToast(err?.message || 'Erro ao moderar.', 'err');
+      }
+    });
+  });
   container.querySelector('#ai-provider')?.addEventListener('change', (e) => {
     const prov = e.target.value;
     const epWrap = container.querySelector('#ai-endpoint-wrap');

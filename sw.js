@@ -1,4 +1,4 @@
-const CACHE_VERSION = '2.2.0';
+const CACHE_VERSION = '3.0.0';
 const CACHE_NAME = `qg-gcm-2027-v${CACHE_VERSION}`;
 
 const APP_SHELL = [
@@ -16,8 +16,12 @@ const APP_SHELL = [
   './data/questions-seed.js',
   './data/lei13022-data.js',
   './data/roadmap-data.js',
+  './js/config.js',
+  './js/supabase-client.js',
   './js/icons.js',
   './js/storage.js',
+  './js/sync.js',
+  './js/turma-service.js',
   './js/state.js',
   './js/srs.js',
   './js/analytics.js',
@@ -25,9 +29,11 @@ const APP_SHELL = [
   './js/ai-mentor.js',
   './js/ui.js',
   './js/app.js',
+  './js/views/auth.js',
   './js/views/onboarding.js',
   './js/views/hubs.js',
   './js/views/mentor.js',
+  './js/views/turma.js',
   './js/views/dashboard.js',
   './js/views/edital.js',
   './js/views/rotina-timer.js',
@@ -43,8 +49,6 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL))
   );
-  // Nao chama skipWaiting() automaticamente: o app exibe aviso discreto
-  // para o usuario atualizar sem perder contexto nem tocar no localStorage.
 });
 
 self.addEventListener('message', (event) => {
@@ -70,9 +74,18 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin) return;
 
-  // Navegacao HTML: tenta rede primeiro e cai no cache offline
+  // Network-Only estrito para Supabase API / Auth / Edge Functions e qualquer origem externa
+  if (
+    url.origin !== self.location.origin ||
+    url.hostname.includes('supabase.co') ||
+    url.pathname.includes('/auth/v1/') ||
+    url.pathname.includes('/rest/v1/') ||
+    url.pathname.includes('/functions/v1/')
+  ) {
+    return;
+  }
+
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
@@ -88,7 +101,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Arquivos estaticos: cache primeiro, atualizacao em segundo plano
   event.respondWith(
     caches.match(request).then((cached) => {
       const fetchPromise = fetch(request)

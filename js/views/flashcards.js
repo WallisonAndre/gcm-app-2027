@@ -5,6 +5,7 @@
 import { icon } from '../icons.js';
 import { getFlashcardStats, isCardDue, isCardMastered, previewIntervals, rateFlashcardSRS } from '../srs.js';
 import { logActivity, todayISO, uid, updateState } from '../state.js';
+import { publishSharedFlashcard } from '../turma-service.js';
 import { confirmDialog, escapeHtml, formatDateBR, showToast } from '../ui.js';
 
 let currentIdx = 0;
@@ -25,7 +26,8 @@ function getFilteredCards(state) {
   });
 }
 
-export function renderFlashcardsView(container, state) {
+export function renderFlashcardsView(container, state, ctx) {
+  const canPublish = Boolean(ctx?.getCloudUser?.() && state.cloud?.activeGroupId);
   const stats = getFlashcardStats(state.flashcards);
   const queue = getFilteredCards(state);
   if (currentIdx >= queue.length) currentIdx = 0;
@@ -164,7 +166,10 @@ export function renderFlashcardsView(container, state) {
                     <div class="text-xs text-muted num">${escapeHtml(c.subject)} · ${c.dueDate ? formatDateBR(c.dueDate) : 'Novo'}</div>
                     <div class="text-xs truncate text-primary" style="margin-top:2px">${escapeHtml(c.front)}</div>
                   </button>
-                  <button type="button" class="btn btn-sm btn-icon btn-ghost" data-del-fc="${c.id}" aria-label="Excluir">${icon('trash', 14)}</button>
+                  <div class="row" style="gap:2px">
+                    ${canPublish ? `<button type="button" class="btn btn-sm btn-icon btn-ghost" data-pub-fc="${c.id}" title="Publicar na turma">${icon('users', 13)}</button>` : ''}
+                    <button type="button" class="btn btn-sm btn-icon btn-ghost" data-del-fc="${c.id}" aria-label="Excluir">${icon('trash', 14)}</button>
+                  </div>
                 </div>
               `).join('')}
               ${queue.length === 0 ? `<div class="empty-state" style="padding:12px">Nenhum card neste filtro.</div>` : ''}
@@ -246,6 +251,21 @@ export function renderFlashcardsView(container, state) {
       currentIdx = Number(btn.dataset.jumpIdx);
       isFlipped = false;
       renderFlashcardsView(container, state);
+    });
+  });
+
+  container.querySelectorAll('[data-pub-fc]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const fc = state.flashcards.find((x) => x.id === btn.dataset.pubFc);
+      if (!fc || !state.cloud?.activeGroupId) return;
+      btn.disabled = true;
+      try {
+        await publishSharedFlashcard(state.cloud.activeGroupId, fc);
+        showToast('Flashcard publicado na turma.');
+      } catch (err) {
+        showToast(err?.message || 'Erro ao publicar.', 'err');
+        btn.disabled = false;
+      }
     });
   });
 

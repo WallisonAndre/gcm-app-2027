@@ -60,8 +60,19 @@ export function renderDashboardView(container, state, ctx) {
   const cutRatio = Math.min(100, Math.round((cut.projectedScore / cut.totalQuestions) * 100));
   const cutMarkPct = Math.min(98, Math.round((cut.cutScorePoints / cut.totalQuestions) * 100));
 
+  const announcements = ctx.getAnnouncements?.() || [];
+  const annHtml = announcements.length > 0 ? announcements.map((a) => `
+    <div class="notice-bar ${a.level === 'urgent' ? 'is-warn' : a.level === 'warn' ? 'is-warn' : 'is-accent'}" style="margin:0">
+      <span class="row" style="gap:8px; align-items:flex-start">
+        ${icon('megaphone', 14)}
+        <span><strong>${escapeHtml(a.title)}</strong>${a.body ? ` — ${escapeHtml(a.body)}` : ''}</span>
+      </span>
+    </div>
+  `).join('') : '';
+
   container.innerHTML = `
     <div class="stack">
+      ${annHtml}
       <!-- Cabecalho enxuto -->
       <section class="row-between" style="flex-wrap:wrap; gap:10px">
         <div>

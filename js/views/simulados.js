@@ -5,6 +5,7 @@
 import { LEI_SECA_LINKS } from '../../data/roadmap-data.js';
 import { icon } from '../icons.js';
 import { getState, logActivity, todayISO, uid, updateState } from '../state.js';
+import { publishSharedQuestion } from '../turma-service.js';
 import { confirmDialog, escapeHtml, formatDateBR, formatTimerClock, showToast } from '../ui.js';
 
 let quiz = {
@@ -310,7 +311,8 @@ function renderRunTab(state) {
   `;
 }
 
-function renderBankTab(state) {
+function renderBankTab(state, ctx) {
+  const canPublish = Boolean(ctx?.getCloudUser?.() && state.cloud?.activeGroupId);
   return `
     <div class="grid-split">
       <form id="add-question-form" class="panel stack-sm">
@@ -376,7 +378,10 @@ function renderBankTab(state) {
                   <div class="text-xs text-muted num">${escapeHtml(q.subject)}${q.lawRef ? ` · ${escapeHtml(q.lawRef)}` : ''}</div>
                   <div class="text-xs truncate text-primary" style="margin-top:2px">${escapeHtml(q.statement)}</div>
                 </div>
-                <button type="button" class="btn btn-sm btn-icon btn-ghost" data-del-q="${q.id}" aria-label="Remover">${icon('trash', 14)}</button>
+                <div class="row" style="gap:4px">
+                  ${canPublish ? `<button type="button" class="btn btn-sm btn-ghost" data-pub-q="${q.id}" title="Publicar na turma">${icon('users', 13)}</button>` : ''}
+                  <button type="button" class="btn btn-sm btn-icon btn-ghost" data-del-q="${q.id}" aria-label="Remover">${icon('trash', 14)}</button>
+                </div>
               </div>
             `).join('')}
           </div>
@@ -511,7 +516,7 @@ export function renderSimuladosView(container, state, ctx) {
         </div>
       </div>
 
-      ${sub === 'run' ? renderRunTab(state) : sub === 'bank' ? renderBankTab(state) : renderHistoryTab(state)}
+      ${sub === 'run' ? renderRunTab(state) : sub === 'bank' ? renderBankTab(state, ctx) : renderHistoryTab(state)}
     </div>
   `;
 
@@ -687,6 +692,21 @@ export function renderSimuladosView(container, state, ctx) {
     } catch (err) {
       showToast(`JSON inválido: ${err.message}`, 'err');
     }
+  });
+
+  container.querySelectorAll('[data-pub-q]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const q = state.questions.find((x) => x.id === btn.dataset.pubQ);
+      if (!q || !state.cloud?.activeGroupId) return;
+      btn.disabled = true;
+      try {
+        await publishSharedQuestion(state.cloud.activeGroupId, q);
+        showToast('Questão publicada na turma.');
+      } catch (err) {
+        showToast(err?.message || 'Erro ao publicar.', 'err');
+        btn.disabled = false;
+      }
+    });
   });
 
   container.querySelectorAll('[data-del-q]').forEach((btn) => {

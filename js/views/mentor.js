@@ -1,20 +1,20 @@
 /**
- * View Mentor IA — Mestre dos Concursos GCM
- * Funciona com API gratuita (Gemini / OpenAI-compatível) e também 100% offline.
+ * View Mentor IA v3.0 — Proxy seguro no servidor (sem pedir chave ao aluno logado),
+ * cota diária, Markdown seguro contra XSS, publicação na turma e modo offline.
  */
 import {
-  askAIMentor,
   buildCopyablePrompt,
   buildLocalMasterDiagnosis,
   GCM_PARETO_GUIDE,
-  generateFlashcardsWithAI,
-  generateQuestionsWithAI,
-  isAIConfigured
+  getAIModeInfo,
+  runAIMentorAction
 } from '../ai-mentor.js';
 import { icon } from '../icons.js';
 import { mergeContentPack } from '../storage.js';
 import { getState, updateState } from '../state.js';
-import { copyToClipboard, escapeHtml, showToast } from '../ui.js';
+import { saveAIConversation } from '../sync.js';
+import { publishSharedFlashcard, publishSharedQuestion } from '../turma-service.js';
+import { copyToClipboard, escapeHtml, renderSafeMarkdown, showToast } from '../ui.js';
 
 let isBusy = false;
 let busyLabel = '';
@@ -27,43 +27,62 @@ function pushMessage(role, text, generated = null) {
       id: 'msg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
       role,
       text,
-      generated, // { type: 'questions'|'flashcards', items: [...], imported: false }
+      generated,
       ts: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
     });
-    if (s.ai.chatHistory.length > 24) {
-      s.ai.chatHistory = s.ai.chatHistory.slice(-24);
-    }
+    if (s.ai.chatHistory.length > 24) s.ai.chatHistory = s.ai.chatHistory.slice(-24);
   });
 }
 
-async function handleSendPrompt(userText, container, ctx) {
+async function handleAction(opts, userDisplayText, container, ctx) {
   const s = getState();
-  const prompt = String(userText || '').trim();
-  if (!prompt || isBusy) return;
+  const modeInfo = getAIModeInfo(s, ctx.getCloudUser?.());
+  if (isBusy) return;
 
-  if (!isAIConfigured(s)) {
+  if (modeInfo.mode === 'offline') {
+    const prompt = opts.copyPrompt || opts.prompt || '';
     const ok = await copyToClipboard(prompt);
-    pushMessage('user', prompt);
+    if (userDisplayText) pushMessage('user', userDisplayText);
     pushMessage(
       'assistant',
       ok
-        ? 'Modo offline ativo: o prompt já foi copiado com seu contexto real. Cole no Gemini ou ChatGPT gratuito — ou adicione uma chave gratuita em Ajustes > Mentor IA para responder direto aqui.'
-        : 'Modo offline ativo. Configure uma chave gratuita em Ajustes > Mentor IA para conversar direto aqui.'
+        ? 'Modo offline ativo: o prompt já foi copiado com seu contexto real. Cole no Gemini/ChatGPT gratuito — ou entre em uma conta para usar a IA segura do servidor.'
+        : 'Modo offline ativo. Entre em sua conta ou configure uma chave própria em **Ajustes → Mentor IA**.'
     );
-    showToast(ok ? 'Prompt copiado para área de transferência.' : 'Configure uma chave API em Ajustes.', 'info');
+    showToast(ok ? 'Prompt copiado.' : 'Modo offline ativo.', 'info');
     return;
   }
 
-  pushMessage('user', prompt);
+  if (userDisplayText) pushMessage('user', userDisplayText);
   isBusy = true;
-  busyLabel = 'Consultando Mentor IA...';
+  busyLabel = opts.busyLabel || 'Consultando Mentor IA...';
   renderMentorView(container, getState(), ctx);
 
   try {
-    const reply = await askAIMentor(getState(), prompt);
-    pushMessage('assistant', reply);
+    const res = await runAIMentorAction(getState(), opts);
+    if (res.usage) {
+      updateState((st) => { st.cloud.aiQuota = res.usage; }, { save: true, render: false });
+    }
+    const generated = res.items && res.items.length > 0
+      ? {
+          type: opts.action === 'generate_questions' ? 'questions' : 'flashcards',
+          items: res.items,
+          imported: false,
+          published: false
+        }
+      : null;
+    pushMessage('assistant', res.reply, generated);
+
+    if (res.source === 'cloud') {
+      saveAIConversation(getState()).then((cid) => {
+        if (cid) updateState((st) => { st.cloud.activeConversationId = cid; }, { save: true, render: false });
+      }).catch(() => {});
+    }
   } catch (err) {
-    pushMessage('assistant', `Não foi possível consultar a IA: ${err.message}`);
+    if (err?.usage) {
+      updateState((st) => { st.cloud.aiQuota = err.usage; }, { save: true, render: false });
+    }
+    pushMessage('assistant', `Não foi possível concluir: ${err.message}`);
     showToast(err.message || 'Erro ao consultar IA.', 'err');
   } finally {
     isBusy = false;
@@ -73,78 +92,88 @@ async function handleSendPrompt(userText, container, ctx) {
 }
 
 export function renderMentorView(container, state, ctx) {
-  const connected = isAIConfigured(state);
+  const cloudUser = ctx.getCloudUser?.() || null;
+  const modeInfo = getAIModeInfo(state, cloudUser);
   const history = state.ai?.chatHistory || [];
-  const providerLabel = state.ai?.provider === 'openai' ? 'OpenAI-compatível' : `Gemini (${state.ai?.model || 'gemini-2.5-flash'})`;
+  const activeGroupId = state.cloud?.activeGroupId || null;
 
-  // Processa payload vindo de Simulados ("Explicar com IA") ou Lei 13.022 ("Tirar dúvida")
   if (ctx?.params?.mentorRequest) {
     const req = ctx.params.mentorRequest;
     ctx.params.mentorRequest = null;
+    const isQ = req.kind === 'explain_question';
     const prompt = buildCopyablePrompt(state, req.kind, req);
-    setTimeout(() => handleSendPrompt(prompt, container, ctx), 50);
+    setTimeout(() => handleAction({
+      action: isQ ? 'explain_error' : 'explain_law',
+      question: req.question,
+      article: req.article,
+      copyPrompt: prompt,
+      busyLabel: isQ ? 'Analisando questão...' : 'Explicando artigo...'
+    }, isQ ? `Explicar questão: ${req.question.subject}` : `Explicar ${req.article.number}`, container, ctx), 50);
   }
+
+  const quotaText = modeInfo.mode === 'cloud' && modeInfo.quota
+    ? `${modeInfo.quota.remaining}/${modeInfo.quota.limit} consultas restantes hoje`
+    : '';
 
   container.innerHTML = `
     <div class="stack">
-      <!-- Barra de status e acoes rapidas -->
       <section class="panel">
         <div class="panel-head">
           <div>
             <div class="row-wrap" style="gap:8px">
               <h3 class="panel-title">Mentor GCM — Mestre dos Concursos</h3>
-              <span class="tag ${connected ? 'tag-ok' : ''}">
-                ${connected ? `Conectado · ${escapeHtml(providerLabel)}` : 'Modo offline (sem chave API)'}
-              </span>
+              <span class="tag ${modeInfo.mode === 'offline' ? '' : 'tag-ok'}">${escapeHtml(modeInfo.label)}</span>
+              ${quotaText ? `<span class="num text-xs text-muted">${escapeHtml(quotaText)}</span>` : ''}
             </div>
             <p class="panel-subtitle">
-              ${connected
-                ? 'Lê seu progresso real, banca, rotina e TAF para responder, explicar erros e gerar questões/cards.'
-                : 'Diagnóstico técnico e prompts prontos funcionam 100% offline. Opcionalmente conecte uma chave gratuita do Gemini.'}
+              ${modeInfo.mode === 'cloud'
+                ? 'IA segura no servidor com seu progresso real. Publique bons lotes direto na turma para economizar cota.'
+                : modeInfo.mode === 'byok'
+                  ? 'Usando sua chave própria salva localmente neste aparelho.'
+                  : 'Diagnóstico local e prompts prontos funcionam offline sem conta.'}
             </p>
           </div>
           <button type="button" class="btn btn-sm" id="btn-config-ai">
-            ${icon('key', 13)} ${connected ? 'Configurar IA' : 'Conectar chave grátis'}
+            ${icon('sliders', 13)} Ajustes IA
           </button>
         </div>
 
-        <div class="row-between" style="flex-wrap:wrap; gap:10px; margin-bottom:12px">
+        <div class="row-between" style="flex-wrap:wrap; gap:10px">
           <div class="row-wrap" style="gap:8px">
             <button type="button" class="btn btn-sm btn-primary" data-mentor-act="diagnose" ${isBusy ? 'disabled' : ''}>
-              ${icon('target', 13)} Diagnóstico completo
+              ${icon('target', 13)} Diagnóstico
             </button>
             <button type="button" class="btn btn-sm" data-mentor-act="plan" ${isBusy ? 'disabled' : ''}>
               ${icon('calendar', 13)} Plano de hoje
             </button>
           </div>
           <div class="row-wrap" style="gap:8px">
-            <select id="mentor-subj-select" class="select input-sm" style="width:170px">
+            <select id="mentor-subj-select" class="select input-sm" style="width:160px">
               ${state.edital.map((s) => `<option value="${s.id}" ${selectedSubjId === s.id ? 'selected' : ''}>${escapeHtml(s.shortName)}</option>`).join('')}
             </select>
             <button type="button" class="btn btn-sm" data-mentor-act="gen_q" ${isBusy ? 'disabled' : ''}>
-              ${icon('file-text', 13)} ${connected ? 'Gerar 5 questões' : 'Prompt 5 questões'}
+              ${icon('file-text', 13)} ${modeInfo.mode === 'offline' ? 'Prompt 5q' : 'Gerar 5 questões'}
             </button>
             <button type="button" class="btn btn-sm" data-mentor-act="gen_fc" ${isBusy ? 'disabled' : ''}>
-              ${icon('layers', 13)} ${connected ? 'Gerar 5 cards' : 'Prompt 5 cards'}
+              ${icon('layers', 13)} ${modeInfo.mode === 'offline' ? 'Prompt 5 cards' : 'Gerar 5 cards'}
             </button>
           </div>
         </div>
 
-        ${isBusy ? `<div class="text-xs text-accent num">${escapeHtml(busyLabel)}</div>` : ''}
+        ${isBusy ? `<div class="text-xs text-accent num" style="margin-top:10px">${escapeHtml(busyLabel)}</div>` : ''}
       </section>
 
-      <!-- Feed de conversa editorial -->
       <section class="panel">
         <div class="panel-head">
-          <h3 class="panel-title">Orientação</h3>
-          ${history.length > 0 ? `<button type="button" class="inline-link" id="btn-clear-chat">${icon('trash', 12)} Limpar conversa</button>` : ''}
+          <h3 class="panel-title">Conversa</h3>
+          ${history.length > 0 ? `<button type="button" class="inline-link" id="btn-clear-chat">${icon('plus', 12)} Nova conversa</button>` : ''}
         </div>
 
         <div class="chat-feed" id="mentor-chat-feed">
           ${history.length === 0 ? `
-            <div class="empty-state" style="text-align:left; padding:12px 0">
+            <div class="empty-state" style="text-align:left; padding:10px 0">
               <div class="text-sm text-secondary prose-read">
-                Use os botões acima para gerar um diagnóstico imediato dos seus dados, montar o plano de hoje ou criar questões/flashcards inéditos no estilo da sua banca.
+                Use as ações acima para gerar diagnóstico técnico, plano de hoje, questões inéditas ou flashcards prontos para revisão espaçada.
               </div>
             </div>
           ` : history.map((msg) => `
@@ -155,15 +184,23 @@ export function renderMentorView(container, state, ctx) {
                 </span>
                 <span class="num text-xs text-muted">${escapeHtml(msg.ts || '')}</span>
               </div>
-              <div class="prose-read text-sm" style="white-space:pre-line; line-height:1.6">${escapeHtml(msg.text)}</div>
+              <div class="prose-read text-sm">${msg.role === 'assistant' ? renderSafeMarkdown(msg.text) : escapeHtml(msg.text)}</div>
               ${msg.generated && Array.isArray(msg.generated.items) && msg.generated.items.length > 0 ? `
-                <div style="margin-top:10px">
+                <div class="row-wrap" style="margin-top:10px; gap:8px">
                   <button type="button" class="btn btn-sm ${msg.generated.imported ? 'btn-ok' : 'btn-primary'}"
                     data-import-msg="${msg.id}" ${msg.generated.imported ? 'disabled' : ''}>
                     ${msg.generated.imported
-                      ? `${icon('check', 13)} Adicionado ao banco`
-                      : `${icon('plus', 13)} Adicionar ${msg.generated.items.length} ${msg.generated.type === 'questions' ? 'questões' : 'flashcards'} ao app`}
+                      ? `${icon('check', 13)} Adicionado ao app`
+                      : `${icon('plus', 13)} Adicionar ${msg.generated.items.length} ao app`}
                   </button>
+                  ${cloudUser && activeGroupId ? `
+                    <button type="button" class="btn btn-sm ${msg.generated.published ? 'btn-ok' : ''}"
+                      data-publish-msg="${msg.id}" ${msg.generated.published ? 'disabled' : ''}>
+                      ${msg.generated.published
+                        ? `${icon('check', 13)} Publicado na turma`
+                        : `${icon('users', 13)} Publicar na turma`}
+                    </button>
+                  ` : ''}
                 </div>
               ` : ''}
             </article>
@@ -175,19 +212,17 @@ export function renderMentorView(container, state, ctx) {
             placeholder="Pergunte sobre lei seca, pegadinha de banca, revisão ou treino TAF..." ${isBusy ? 'disabled' : ''}></textarea>
           <button type="submit" class="btn btn-primary btn-lg shrink-0" ${isBusy ? 'disabled' : ''}>
             ${icon('send', 15)}
-            <span class="hide-mobile">${connected ? 'Enviar' : 'Copiar prompt'}</span>
+            <span class="hide-mobile">${modeInfo.mode === 'offline' ? 'Copiar prompt' : 'Enviar'}</span>
           </button>
         </form>
       </section>
 
-      <!-- Dossiê 80/20 GCM -->
       <section class="panel">
         <div class="panel-head">
           <div>
             <h3 class="panel-title">Dossiê 80/20 — O que mais cai em GCM</h3>
-            <p class="panel-subtitle">Checklist de custo-benefício baseado nos editais mais cobrados de Guarda Municipal.</p>
+            <p class="panel-subtitle">Referência offline dos pontos mais cobrados em provas.</p>
           </div>
-          <span class="tag">Offline</span>
         </div>
         <div class="row-list">
           ${GCM_PARETO_GUIDE.map((item) => `
@@ -216,7 +251,10 @@ export function renderMentorView(container, state, ctx) {
   });
 
   container.querySelector('#btn-clear-chat')?.addEventListener('click', () => {
-    updateState((s) => { s.ai.chatHistory = []; });
+    updateState((s) => {
+      s.ai.chatHistory = [];
+      s.cloud.activeConversationId = null;
+    });
   });
 
   container.querySelectorAll('[data-mentor-act]').forEach((btn) => {
@@ -226,59 +264,48 @@ export function renderMentorView(container, state, ctx) {
       const subj = s.edital.find((x) => x.id === selectedSubjId) || s.edital[1];
 
       if (act === 'diagnose') {
-        if (!isAIConfigured(s)) {
-          const text = buildLocalMasterDiagnosis(s);
-          pushMessage('assistant', text);
+        if (modeInfo.mode === 'offline') {
+          pushMessage('assistant', buildLocalMasterDiagnosis(s));
           showToast('Diagnóstico offline gerado.');
           return;
         }
-        await handleSendPrompt('Faça um diagnóstico técnico direto do meu momento atual, apontando meu maior gargalo para bater a nota de corte, o ajuste do TAF e o que priorizar nos próximos 7 dias.', container, ctx);
+        await handleAction({
+          action: 'chat',
+          prompt: 'Faça um diagnóstico técnico direto do meu momento atual: maior gargalo para bater o corte, ajuste do TAF e prioridades dos próximos 7 dias.',
+          busyLabel: 'Gerando diagnóstico...'
+        }, 'Diagnóstico completo', container, ctx);
         return;
       }
 
       if (act === 'plan') {
         const prompt = buildCopyablePrompt(s, 'plan_today');
-        await handleSendPrompt(prompt, container, ctx);
+        await handleAction({ action: 'chat', prompt, copyPrompt: prompt, busyLabel: 'Montando plano de hoje...' }, 'Plano de hoje', container, ctx);
         return;
       }
 
-      if (act === 'gen_q' || act === 'gen_fc') {
-        const kind = act === 'gen_q' ? 'generate_questions_json' : 'generate_flashcards_json';
-        if (!isAIConfigured(s)) {
-          const prompt = buildCopyablePrompt(s, kind, { subjectId: subj.id, subjectName: subj.shortName, count: 5 });
-          await copyToClipboard(prompt);
-          pushMessage('assistant', `Prompt copiado para gerar 5 ${act === 'gen_q' ? 'questões' : 'flashcards'} de ${subj.shortName} no formato exato do app.\n\nCole em qualquer IA gratuita (Gemini ou ChatGPT), copie o JSON retornado e importe em Praticar > Banco e JSON ou Ajustes > Compartilhar.`);
-          showToast('Prompt JSON copiado.', 'info');
-          return;
-        }
+      if (act === 'gen_q') {
+        const prompt = buildCopyablePrompt(s, 'generate_questions_json', { subjectId: subj.id, subjectName: subj.shortName, count: 5 });
+        await handleAction({
+          action: 'generate_questions',
+          subjectId: subj.id,
+          subjectName: subj.shortName,
+          count: 5,
+          copyPrompt: prompt,
+          busyLabel: `Gerando 5 questões de ${subj.shortName}...`
+        }, `Gerar 5 questões de ${subj.shortName}`, container, ctx);
+        return;
+      }
 
-        isBusy = true;
-        busyLabel = act === 'gen_q' ? `Gerando 5 questões de ${subj.shortName}...` : `Gerando 5 flashcards de ${subj.shortName}...`;
-        renderMentorView(container, getState(), ctx);
-        try {
-          if (act === 'gen_q') {
-            const items = await generateQuestionsWithAI(getState(), { subjectId: subj.id, subjectName: subj.shortName, count: 5 });
-            pushMessage(
-              'assistant',
-              `Gerei ${items.length} questões inéditas de ${subj.shortName}. Clique abaixo para mesclar direto no seu banco offline sem duplicados.`,
-              { type: 'questions', items, imported: false }
-            );
-          } else {
-            const items = await generateFlashcardsWithAI(getState(), { subjectId: subj.id, subjectName: subj.shortName, count: 5 });
-            pushMessage(
-              'assistant',
-              `Gerei ${items.length} flashcards de ${subj.shortName}. Clique abaixo para enviar direto à fila de revisão SRS.`,
-              { type: 'flashcards', items, imported: false }
-            );
-          }
-        } catch (err) {
-          pushMessage('assistant', `Erro ao gerar conteúdo: ${err.message}`);
-          showToast(err.message || 'Falha ao gerar conteúdo.', 'err');
-        } finally {
-          isBusy = false;
-          busyLabel = '';
-          renderMentorView(container, getState(), ctx);
-        }
+      if (act === 'gen_fc') {
+        const prompt = buildCopyablePrompt(s, 'generate_flashcards_json', { subjectId: subj.id, subjectName: subj.shortName, count: 5 });
+        await handleAction({
+          action: 'generate_flashcards',
+          subjectId: subj.id,
+          subjectName: subj.shortName,
+          count: 5,
+          copyPrompt: prompt,
+          busyLabel: `Gerando 5 flashcards de ${subj.shortName}...`
+        }, `Gerar 5 flashcards de ${subj.shortName}`, container, ctx);
       }
     });
   });
@@ -290,16 +317,34 @@ export function renderMentorView(container, state, ctx) {
       updateState((s) => {
         const msg = s.ai.chatHistory.find((m) => m.id === msgId);
         if (!msg?.generated || msg.generated.imported) return;
-        const payload = msg.generated.type === 'questions'
-          ? { questions: msg.generated.items }
-          : { flashcards: msg.generated.items };
+        const payload = msg.generated.type === 'questions' ? { questions: msg.generated.items } : { flashcards: msg.generated.items };
         summary = mergeContentPack(s, payload);
         msg.generated.imported = true;
       });
-      if (summary) {
-        const added = summary.addedQuestions + summary.addedCards;
-        const skipped = summary.skippedQuestions + summary.skippedCards;
-        showToast(`${added} adicionado(s), ${skipped} já existiam.`);
+      if (summary) showToast(`${summary.addedQuestions + summary.addedCards} adicionado(s), ${summary.skippedQuestions + summary.skippedCards} já existiam.`);
+    });
+  });
+
+  container.querySelectorAll('[data-publish-msg]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const msgId = btn.dataset.publishMsg;
+      const msg = getState().ai.chatHistory.find((m) => m.id === msgId);
+      if (!msg?.generated || !activeGroupId) return;
+      btn.disabled = true;
+      try {
+        if (msg.generated.type === 'questions') {
+          await Promise.all(msg.generated.items.map((q) => publishSharedQuestion(activeGroupId, q)));
+        } else {
+          await Promise.all(msg.generated.items.map((fc) => publishSharedFlashcard(activeGroupId, fc)));
+        }
+        updateState((s) => {
+          const target = s.ai.chatHistory.find((m) => m.id === msgId);
+          if (target?.generated) target.generated.published = true;
+        });
+        showToast('Publicado no banco da turma.');
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err?.message || 'Erro ao publicar na turma.', 'err');
       }
     });
   });
@@ -310,17 +355,14 @@ export function renderMentorView(container, state, ctx) {
     const txt = inp?.value.trim();
     if (!txt) return;
     inp.value = '';
-    await handleSendPrompt(txt, container, ctx);
+    await handleAction({ action: 'chat', prompt: txt, copyPrompt: txt }, txt, container, ctx);
   });
 
   container.querySelectorAll('[data-pareto-go]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const route = btn.dataset.paretoGo;
       const subj = btn.dataset.paretoSubj;
-      if (route === 'simulados' && subj) {
-        ctx.startQuickQuiz({ subjectId: subj, count: 5 });
-        return;
-      }
+      if (route === 'simulados' && subj) { ctx.startQuickQuiz({ subjectId: subj, count: 5 }); return; }
       ctx.navigate(route);
     });
   });

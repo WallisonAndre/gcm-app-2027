@@ -1,5 +1,5 @@
 /**
- * Hubs Unificados — Simplificam a navegação de 9 telas para 6 destinos claros.
+ * Hubs Unificados — 6 destinos principais no desktop, 5 no mobile.
  */
 import { updateState } from '../state.js';
 import { renderEditalView } from './edital.js';
@@ -7,6 +7,7 @@ import { renderLeiSecaView } from './lei-seca.js';
 import { renderRotinaTimerView } from './rotina-timer.js';
 import { renderSimuladosView } from './simulados.js';
 import { renderFlashcardsView } from './flashcards.js';
+import { renderTurmaView } from './turma.js';
 import { renderTafView } from './taf.js';
 import { renderPosseView } from './posse.js';
 
@@ -58,7 +59,8 @@ export function renderPraticarHub(container, state, ctx) {
   const active = state.ui.praticarSub || 'simulados';
   const tabs = [
     { id: 'simulados', label: 'Simulados e banco' },
-    { id: 'flashcards', label: 'Flashcards 3D' }
+    { id: 'flashcards', label: 'Flashcards 3D' },
+    { id: 'turma', label: 'Turma' }
   ];
   mountHub(
     container,
@@ -67,6 +69,7 @@ export function renderPraticarHub(container, state, ctx) {
     (id) => updateState((s) => { s.ui.praticarSub = id; }),
     (inner) => {
       if (active === 'flashcards') renderFlashcardsView(inner, state, ctx);
+      else if (active === 'turma') renderTurmaView(inner, state, ctx);
       else renderSimuladosView(inner, state, ctx);
     }
   );
